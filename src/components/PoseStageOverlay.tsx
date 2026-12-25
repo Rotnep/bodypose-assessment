@@ -1,6 +1,7 @@
 import React, { useCallback, useRef, useState } from "react";
 import {
   POSE_LANDMARK_INDEX,
+  extractFacePrivacyRegion,
   type AlignmentAnalysisResult,
   type BonyLandmarkSet,
   type LegSide,
@@ -23,6 +24,10 @@ interface PoseStageOverlayProps {
   calibrationEnabled: boolean;
   calibration: ManualCalibrationPins;
   strings: UIStrings;
+  faceBlurEnabled?: boolean;
+  ghostLandmarks?: readonly NormalizedLandmark[] | null;
+  sagittalSide?: LegSide | "auto";
+  onChangeSagittalSide?: (side: LegSide | "auto") => void;
   onMovePoseLandmark: (landmarkIndex: number, nextPoint: Point2D) => void;
   onMoveCalibrationPin: (
     side: LegSide,
@@ -112,6 +117,12 @@ function sagittalStrokeColor(
   return "#0d9488";
 }
 
+function isValidLandmark(
+  lm: NormalizedLandmark | undefined
+): lm is NormalizedLandmark {
+  return Boolean(lm && Number.isFinite(lm.x) && Number.isFinite(lm.y));
+}
+
 export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
   landmarks,
   analysis,
@@ -123,6 +134,10 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
   calibrationEnabled,
   calibration,
   strings,
+  faceBlurEnabled = false,
+  ghostLandmarks = null,
+  sagittalSide = "auto",
+  onChangeSagittalSide,
   onMovePoseLandmark,
   onMoveCalibrationPin,
 }) => {
@@ -583,6 +598,131 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
   const sagPxToe = toPx(primarySag.footIndex);
   const sagColor = sagittalStrokeColor(primarySag.classification);
 
+  const sagPillX = Math.min(
+    STAGE_WIDTH - 84,
+    Math.max(6, sagPxKnee.x + (primarySag.facingDirection > 0 ? 22 : -100))
+  );
+  const sagPillY = Math.min(stageHeight - 42, Math.max(6, sagPxKnee.y - 20));
+
+  const faceRegion =
+    faceBlurEnabled && backgroundImageUrl
+      ? extractFacePrivacyRegion(landmarks)
+      : null;
+
+  const renderGhostOverlay = () => {
+    if (!ghostLandmarks || ghostLandmarks.length < 33) {
+      return null;
+    }
+
+    if (isAnterior) {
+      const indices = [
+        POSE_LANDMARK_INDEX.RIGHT_HIP,
+        POSE_LANDMARK_INDEX.LEFT_HIP,
+        POSE_LANDMARK_INDEX.RIGHT_KNEE,
+        POSE_LANDMARK_INDEX.LEFT_KNEE,
+        POSE_LANDMARK_INDEX.RIGHT_ANKLE,
+        POSE_LANDMARK_INDEX.LEFT_ANKLE,
+      ];
+      if (!indices.every((idx) => isValidLandmark(ghostLandmarks[idx]))) {
+        return null;
+      }
+      const gRHip = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.RIGHT_HIP]);
+      const gLHip = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.LEFT_HIP]);
+      const gRKnee = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.RIGHT_KNEE]);
+      const gLKnee = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.LEFT_KNEE]);
+      const gRAnkle = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.RIGHT_ANKLE]);
+      const gLAnkle = toPx(ghostLandmarks[POSE_LANDMARK_INDEX.LEFT_ANKLE]);
+
+      return (
+        <g
+          data-testid="ghost-skeleton-overlay"
+          opacity={0.55}
+          className="pointer-events-none"
+        >
+          <line
+            x1={gRHip.x}
+            y1={gRHip.y}
+            x2={gLHip.x}
+            y2={gLHip.y}
+            stroke="#8b5cf6"
+            strokeWidth={3}
+            strokeDasharray="6 4"
+            strokeLinecap="round"
+          />
+          <polyline
+            points={`${gRHip.x},${gRHip.y} ${gRKnee.x},${gRKnee.y} ${gRAnkle.x},${gRAnkle.y}`}
+            fill="none"
+            stroke="#8b5cf6"
+            strokeWidth={3.5}
+            strokeDasharray="6 4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <polyline
+            points={`${gLHip.x},${gLHip.y} ${gLKnee.x},${gLKnee.y} ${gLAnkle.x},${gLAnkle.y}`}
+            fill="none"
+            stroke="#8b5cf6"
+            strokeWidth={3.5}
+            strokeDasharray="6 4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          {[gRHip, gLHip, gRKnee, gLKnee, gRAnkle, gLAnkle].map((pt, idx) => (
+            <circle key={idx} cx={pt.x} cy={pt.y} r={4.5} fill="#8b5cf6" />
+          ))}
+        </g>
+      );
+    }
+
+    const sideIsRight = primarySag.side === "right";
+    const sHipIdx = sideIsRight
+      ? POSE_LANDMARK_INDEX.RIGHT_HIP
+      : POSE_LANDMARK_INDEX.LEFT_HIP;
+    const sKneeIdx = sideIsRight
+      ? POSE_LANDMARK_INDEX.RIGHT_KNEE
+      : POSE_LANDMARK_INDEX.LEFT_KNEE;
+    const sAnkleIdx = sideIsRight
+      ? POSE_LANDMARK_INDEX.RIGHT_ANKLE
+      : POSE_LANDMARK_INDEX.LEFT_ANKLE;
+    const sHeelIdx = sideIsRight
+      ? POSE_LANDMARK_INDEX.RIGHT_HEEL
+      : POSE_LANDMARK_INDEX.LEFT_HEEL;
+    const sToeIdx = sideIsRight
+      ? POSE_LANDMARK_INDEX.RIGHT_FOOT_INDEX
+      : POSE_LANDMARK_INDEX.LEFT_FOOT_INDEX;
+    const sagIndices = [sHipIdx, sKneeIdx, sAnkleIdx, sHeelIdx, sToeIdx];
+    if (!sagIndices.every((idx) => isValidLandmark(ghostLandmarks[idx]))) {
+      return null;
+    }
+
+    const gHip = toPx(ghostLandmarks[sHipIdx]);
+    const gKnee = toPx(ghostLandmarks[sKneeIdx]);
+    const gAnkle = toPx(ghostLandmarks[sAnkleIdx]);
+    const gHeel = toPx(ghostLandmarks[sHeelIdx]);
+    const gToe = toPx(ghostLandmarks[sToeIdx]);
+
+    return (
+      <g
+        data-testid="ghost-skeleton-overlay"
+        opacity={0.55}
+        className="pointer-events-none"
+      >
+        <polyline
+          points={`${gHip.x},${gHip.y} ${gKnee.x},${gKnee.y} ${gAnkle.x},${gAnkle.y} ${gHeel.x},${gHeel.y} ${gToe.x},${gToe.y}`}
+          fill="none"
+          stroke="#8b5cf6"
+          strokeWidth={3.5}
+          strokeDasharray="6 4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        {[gHip, gKnee, gAnkle, gHeel, gToe].map((pt, idx) => (
+          <circle key={idx} cx={pt.x} cy={pt.y} r={4.5} fill="#8b5cf6" />
+        ))}
+      </g>
+    );
+  };
+
   return (
     <div className="relative w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-700/80 dark:bg-slate-900/70">
       {/* Subtle orientation label bar */}
@@ -592,11 +732,49 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
             ? strings.patientOrientationAnterior
             : strings.patientOrientationSagittal}
         </span>
-        {activeDrag && (
-          <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[11px] font-semibold text-teal-800 dark:bg-teal-900/50 dark:text-teal-200">
-            {activeDrag.label}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {!isAnterior && onChangeSagittalSide && (
+            <div
+              className="no-print inline-flex items-center gap-1"
+              role="group"
+              aria-label={strings.sagittalSideLabel}
+            >
+              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                {strings.sagittalSideLabel}
+              </span>
+              {(
+                [
+                  { id: "btn-sagittal-side-auto", value: "auto", label: strings.sagittalSideAutoOpt },
+                  { id: "btn-sagittal-side-right", value: "right", label: strings.sagittalSideRightOpt },
+                  { id: "btn-sagittal-side-left", value: "left", label: strings.sagittalSideLeftOpt },
+                ] as const
+              ).map((opt) => {
+                const selected = sagittalSide === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    id={opt.id}
+                    aria-pressed={selected}
+                    onClick={() => onChangeSagittalSide(opt.value)}
+                    className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                      selected
+                        ? "bg-teal-600 text-white"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {activeDrag && (
+            <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[11px] font-semibold text-teal-800 dark:bg-teal-900/50 dark:text-teal-200">
+              {activeDrag.label}
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="relative mx-auto flex w-full max-w-[520px] items-center justify-center">
@@ -723,6 +901,9 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
               />
             </g>
           )}
+
+          {/* Optional dashed violet baseline ghost overlay */}
+          {renderGhostOverlay()}
 
           {/* ANTERIOR OVERLAY */}
           {isAnterior && (
@@ -860,7 +1041,7 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
                     strokeWidth={2.6}
                   />
                   <g
-                    transform={`translate(${(sagPxKnee.x + (primarySag.facingDirection > 0 ? 22 : -100)).toFixed(1)}, ${(sagPxKnee.y - 20).toFixed(1)})`}
+                    transform={`translate(${sagPillX.toFixed(1)}, ${sagPillY.toFixed(1)})`}
                   >
                     <rect
                       width={78}
@@ -933,6 +1114,39 @@ export const PoseStageOverlay: React.FC<PoseStageOverlayProps> = ({
               )}
             </g>
           )}
+          {/* PDPA Auto Face Privacy Mask */}
+          {faceBlurEnabled && backgroundImageUrl && faceRegion && faceRegion.visible && (() => {
+            const cx = faceRegion.cx * STAGE_WIDTH;
+            const cy = faceRegion.cy * stageHeight;
+            const rx = faceRegion.rx * STAGE_WIDTH;
+            const ry = faceRegion.ry * stageHeight;
+            const labelY = Math.min(stageHeight - 10, Math.max(12, cy + 3));
+            return (
+              <g data-testid="face-privacy-mask" className="pointer-events-none">
+                <ellipse
+                  cx={cx}
+                  cy={cy}
+                  rx={rx}
+                  ry={ry}
+                  fill="#0f172a"
+                  fillOpacity={0.94}
+                  stroke="#5eead4"
+                  strokeWidth={2}
+                  strokeDasharray="5 4"
+                />
+                <text
+                  x={Math.min(STAGE_WIDTH - 36, Math.max(36, cx))}
+                  y={labelY}
+                  textAnchor="middle"
+                  fill="#99f6e4"
+                  fontSize={Math.max(8.5, Math.min(10.5, rx * 0.28))}
+                  fontWeight={700}
+                >
+                  {strings.btnFaceBlurOn}
+                </text>
+              </g>
+            );
+          })()}
         </svg>
       </div>
 

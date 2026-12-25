@@ -65,3 +65,53 @@
 .tabular-nums-clinical {
   font-variant-numeric: tabular-nums;
 }
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  :root,
+  .dark,
+  html,
+  body {
+    --surface-canvas: #ffffff;
+    --surface-card: #ffffff;
+    --surface-subtle: #f8fafc;
+    --border-subtle: #cbd5e1;
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    color-scheme: light;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .clinical-card,
+  .dark .clinical-card,
+  section {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    box-shadow: none !important;
+    background-color: #ffffff !important;
+    border-color: #cbd5e1 !important;
+    color: #0f172a !important;
+  }
+
+  .dark h1,
+  .dark h2,
+  .dark h3,
+  .dark h4,
+  .dark p,
+  .dark li,
+  .dark label {
+    color: #0f172a !important;
+  }
+
+  .dark pre {
+    background-color: #f8fafc !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+}
+

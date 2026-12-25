@@ -1031,3 +1031,691 @@ export function toPTBaselineDeformityPayload(
     right: buildLegPayload(result.anterior.right, result.sagittal.right),
   };
 }
+
+function computeMedian(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid];
+  }
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Computes the per-landmark coordinate-wise median (x, y, z, visibility)
+ * across a window of pose frames for temporal stability capture.
+ */
+export function computeMedianLandmarks(
+  frames: readonly (readonly NormalizedLandmark[])[]
+): NormalizedLandmark[] {
+  if (frames.length === 0) {
+    throw new Error("Cannot compute median landmarks from an empty frame list.");
+  }
+
+  const count = frames[0].length;
+  if (count === 0) {
+    throw new Error("Cannot compute median landmarks from frames with zero landmarks.");
+  }
+
+  for (let f = 1; f < frames.length; f++) {
+    if (frames[f].length !== count) {
+      throw new Error(
+        `Inconsistent landmark count across frames: expected ${count}, received ${frames[f].length} at frame ${f}.`
+      );
+    }
+  }
+
+  const result: NormalizedLandmark[] = [];
+  for (let i = 0; i < count; i++) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const zs: number[] = [];
+    const visibilities: number[] = [];
+
+    for (const frame of frames) {
+      const lm = frame[i];
+      if (!lm || !Number.isFinite(lm.x) || !Number.isFinite(lm.y)) {
+        throw new Error(`Missing or invalid pose landmark at index ${i}.`);
+      }
+      xs.push(lm.x);
+      ys.push(lm.y);
+      if (lm.z !== undefined && Number.isFinite(lm.z)) {
+        zs.push(lm.z);
+      }
+      if (lm.visibility !== undefined && Number.isFinite(lm.visibility)) {
+        visibilities.push(lm.visibility);
+      }
+    }
+
+    const medianLm: NormalizedLandmark = {
+      x: computeMedian(xs),
+      y: computeMedian(ys),
+    };
+    if (zs.length > 0) {
+      medianLm.z = computeMedian(zs);
+    }
+    if (visibilities.length > 0) {
+      medianLm.visibility = computeMedian(visibilities);
+    }
+    result.push(medianLm);
+  }
+
+  return result;
+}
+
+export interface FacePrivacyRegion {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  visible: boolean;
+}
+
+const FACE_LANDMARK_MIN_VISIBILITY = 0.2;
+
+function isFinitePoint(lm: NormalizedLandmark | undefined): lm is NormalizedLandmark {
+  return Boolean(lm && Number.isFinite(lm.x) && Number.isFinite(lm.y));
+}
+
+function getLmVisibility(lm: NormalizedLandmark): number {
+  return lm.visibility !== undefined && Number.isFinite(lm.visibility)
+    ? clamp(lm.visibility, 0, 1)
+    : 1;
+}
+
+/**
+ * Extracts a padded normalized [0, 1] privacy oval covering the head/face
+ * using MediaPipe face landmarks (0..10), falling back to NOSE + shoulder width
+ * when ears/eyes are missing or left at placeholder default coordinates.
+ */
+export function extractFacePrivacyRegion(
+  landmarks: readonly NormalizedLandmark[]
+): FacePrivacyRegion | null {
+  if (landmarks.length === 0) {
+    return null;
+  }
+
+  const noseRaw = landmarks[POSE_LANDMARK_INDEX.NOSE];
+  const nose = isFinitePoint(noseRaw) ? noseRaw : null;
+
+  const leftShoulderRaw = landmarks[POSE_LANDMARK_INDEX.LEFT_SHOULDER];
+  const rightShoulderRaw = landmarks[POSE_LANDMARK_INDEX.RIGHT_SHOULDER];
+  const leftShoulder = isFinitePoint(leftShoulderRaw) ? leftShoulderRaw : null;
+  const rightShoulder = isFinitePoint(rightShoulderRaw) ? rightShoulderRaw : null;
+
+  const shoulderWidth =
+    leftShoulder && rightShoulder
+      ? Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y)
+      : null;
+
+  const maxFaceRadius =
+    shoulderWidth !== null && shoulderWidth >= 0.08
+      ? Math.max(0.22, shoulderWidth * 0.85)
+      : 0.25;
+
+  // Gather non-nose face landmarks (1..10), rejecting placeholder defaults at (0.5, 0.5).
+  const candidateNonNose: NormalizedLandmark[] = [];
+  for (let i = 1; i <= 10; i++) {
+    const lm = landmarks[i];
+    if (!isFinitePoint(lm)) continue;
+    const isAtCenterDefault = Math.hypot(lm.x - 0.5, lm.y - 0.5) < 1e-3;
+    if (nose) {
+      const distToNose = Math.hypot(lm.x - nose.x, lm.y - nose.y);
+      if (isAtCenterDefault && distToNose > 0.1) continue;
+      if (distToNose > maxFaceRadius) continue;
+    }
+    candidateNonNose.push(lm);
+  }
+
+  // Verify non-nose points are not all collapsed to one identical placeholder coordinate.
+  let hasSpread = false;
+  if (candidateNonNose.length >= 2) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const lm of candidateNonNose) {
+      if (lm.x < minX) minX = lm.x;
+      if (lm.x > maxX) maxX = lm.x;
+      if (lm.y < minY) minY = lm.y;
+      if (lm.y > maxY) maxY = lm.y;
+    }
+    hasSpread = Math.hypot(maxX - minX, maxY - minY) >= 0.015;
+  }
+
+  const usableFace: NormalizedLandmark[] = [];
+  if (hasSpread) {
+    for (const lm of candidateNonNose) {
+      usableFace.push(lm);
+    }
+    if (nose) {
+      usableFace.push(nose);
+    }
+  }
+
+  if (usableFace.length >= 3) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let maxVis = 0;
+
+    for (const lm of usableFace) {
+      if (lm.x < minX) minX = lm.x;
+      if (lm.x > maxX) maxX = lm.x;
+      if (lm.y < minY) minY = lm.y;
+      if (lm.y > maxY) maxY = lm.y;
+      const v = getLmVisibility(lm);
+      if (v > maxVis) maxVis = v;
+    }
+
+    const spanX = Math.max(maxX - minX, 0.03);
+    const spanY = Math.max(maxY - minY, 0.035);
+    const cx = clamp((minX + maxX) / 2, 0, 1);
+    const cy = clamp((minY + maxY) / 2 - spanY * 0.08, 0, 1);
+    const rx = clamp(Math.max(spanX * 0.72, 0.03), 0.03, 0.28);
+    const ry = clamp(Math.max(spanY * 1.25, spanX * 0.85, 0.04), 0.04, 0.32);
+
+    return {
+      cx: round4(cx),
+      cy: round4(cy),
+      rx: round4(rx),
+      ry: round4(ry),
+      visible: maxVis >= FACE_LANDMARK_MIN_VISIBILITY,
+    };
+  }
+
+  // Fallback to NOSE + shoulder width (or neck distance for narrow side-view shoulders).
+  if (!nose) {
+    return null;
+  }
+
+  let headWidthBase: number;
+  let headHeightBase: number;
+  let cxRaw = nose.x;
+
+  if (shoulderWidth !== null && shoulderWidth >= 0.08) {
+    headWidthBase = clamp(shoulderWidth * 0.24, 0.045, 0.18);
+    headHeightBase = clamp(shoulderWidth * 0.28, 0.055, 0.22);
+  } else if (leftShoulder || rightShoulder) {
+    const midShoulderX =
+      leftShoulder && rightShoulder
+        ? (leftShoulder.x + rightShoulder.x) / 2
+        : (leftShoulder ?? rightShoulder)!.x;
+    const midShoulderY =
+      leftShoulder && rightShoulder
+        ? (leftShoulder.y + rightShoulder.y) / 2
+        : (leftShoulder ?? rightShoulder)!.y;
+    const neckDist = Math.abs(midShoulderY - nose.y);
+    const scale = clamp(neckDist * 1.1, 0.05, 0.16);
+    headWidthBase = clamp(scale * 0.9, 0.045, 0.18);
+    headHeightBase = clamp(scale * 1.05, 0.055, 0.22);
+    // In side profile, shift slightly from the nose back toward the skull center above the shoulder.
+    cxRaw = nose.x + clamp((midShoulderX - nose.x) * 0.3, -headWidthBase * 0.4, headWidthBase * 0.4);
+  } else {
+    headWidthBase = 0.075;
+    headHeightBase = 0.09;
+  }
+
+  const cx = clamp(cxRaw, 0, 1);
+  const cy = clamp(nose.y - headHeightBase * 0.08, 0, 1);
+
+  return {
+    cx: round4(cx),
+    cy: round4(cy),
+    rx: round4(headWidthBase),
+    ry: round4(headHeightBase),
+    visible: getLmVisibility(nose) >= FACE_LANDMARK_MIN_VISIBILITY,
+  };
+}
+
+export interface ClinicalImplicationItem {
+  id: string;
+  severity: "info" | "caution" | "high";
+  title_en: string;
+  title_th: string;
+  detail_en: string;
+  detail_th: string;
+  suggested_max_tier?: 1 | 2 | 3 | 4;
+}
+
+export interface ClinicalImplicationExtras {
+  aromFlexDeg?: number | null;
+  fppaPeakDeg?: number | null;
+  pelvicDropDeg?: number | null;
+}
+
+function deriveSingleViewImplications(
+  result: AlignmentAnalysisResult,
+  extras?: ClinicalImplicationExtras
+): ClinicalImplicationItem[] {
+  const items: ClinicalImplicationItem[] = [];
+
+  if (result.primarySeverity === "severe") {
+    items.push({
+      id: "severe_deformity",
+      severity: "high",
+      title_en: "Severe alignment deviation detected",
+      title_th: "พบแนวข้อเข่าผิดรูปในระดับรุนแรง",
+      detail_en:
+        "Cap initial HEP progression at Tier 2 pending licensed PT examination and emphasize proximal hip control to reduce abnormal joint loading.",
+      detail_th:
+        "แนะนำจำกัดระดับความยากของท่าออกกำลังกายเริ่มต้นไม่เกิน Tier 2 รอการตรวจประเมินจากนักกายภาพบำบัด และเน้นการควบคุมกล้ามเนื้อสะโพกส่วนต้นเพื่อลดแรงกดทับผิดแนวที่ข้อเข่า",
+      suggested_max_tier: 2,
+    });
+  }
+
+  const primarySagittal = result.sagittal[result.sagittal.primarySide];
+  const isRecurvatum =
+    result.primaryDeformity === "recurvatum" ||
+    (result.viewPlane === "sagittal" &&
+      primarySagittal.classification === "recurvatum");
+  const isFlexionContracture =
+    result.primaryDeformity === "flexion_contracture" ||
+    (result.viewPlane === "sagittal" &&
+      primarySagittal.classification === "flexion_contracture");
+
+  if (isRecurvatum) {
+    items.push({
+      id: "recurvatum",
+      severity: "caution",
+      title_en: "Genu recurvatum precaution",
+      title_th: "ข้อควรระวังภาวะเข่าแอ่นหลัง (Genu Recurvatum)",
+      detail_en:
+        "Avoid terminal knee locking, snapping into hyperextension, and Terminal Knee Extension (TKE) band drills. Cue soft-knee control in standing tasks.",
+      detail_th:
+        "หลีกเลี่ยงการล็อกเข่าสุดหรือกระแทกแอ่นหลัง รวมถึงหลีกเลี่ยงท่าดึงยางยืดเหยียดเข่าสุด (TKE) และเน้นการฝึกควบคุมเข่าไม่ให้แอ่นในท่ายืน",
+    });
+  }
+
+  if (isFlexionContracture) {
+    items.push({
+      id: "flexion_contracture",
+      severity: "caution",
+      title_en: "Incomplete standing knee extension",
+      title_th: "ข้อเข่าเหยียดไม่สุดในท่ายืน (Flexion Contracture)",
+      detail_en:
+        "Prioritize gentle progressive knee extension mobility and hamstring flexibility before advancing standing closed-chain load.",
+      detail_th:
+        "ให้ความสำคัญกับการยืดเหยียดข้อเข่าอย่างค่อยเป็นค่อยไปและเพิ่มความยืดหยุ่นกล้ามเนื้อต้นขาด้านหลังก่อนเพิ่มแรงกดในท่ายืนแบบลงน้ำหนัก",
+    });
+  }
+
+  if (result.viewPlane === "anterior") {
+    const elevatedQ =
+      result.anterior.left.qAngle.classification === "elevated" ||
+      result.anterior.right.qAngle.classification === "elevated";
+    if (elevatedQ) {
+      items.push({
+        id: "elevated_q_angle",
+        severity: "caution",
+        title_en: "Elevated Q-angle (patellofemoral precaution)",
+        title_th: "ค่า Q-angle สูง (ข้อควรระวังลูกสะบ้าและกระดูกต้นขา)",
+        detail_en:
+          "Apply patellofemoral tracking precautions: prioritize hip abductors (clamshell, iso hip abd) and monitor anterior knee pain during SAQ 30°-0°.",
+        detail_th:
+          "ระวังแนวการเคลื่อนตัวของลูกสะบ้า เน้นเสริมความแข็งแรงกล้ามเนื้อกางสะโพก (clamshell, iso hip abd) และสังเกตอาการปวดหน้าเข่าขณะทำท่า SAQ 30°-0°",
+      });
+    }
+
+    if (result.anterior.pelvicTilt.asymmetryFlag) {
+      items.push({
+        id: "pelvic_tilt_asymmetry",
+        severity: "caution",
+        title_en: "Pelvic obliquity / apparent LLD cue",
+        title_th: "เชิงกรานเอียง / สัญญาณความยาวขาไม่เท่ากัน",
+        detail_en:
+          "Confirm true vs apparent leg length discrepancy (LLD) with a clinical tape measure. Avoid unilateral high step-ups if discrepancy is >= 1.5 cm.",
+        detail_th:
+          "ยืนยันความยาวขาจริงเทียบกับความยาวขาเทียมด้วยสายวัดทางคลินิก และหลีกเลี่ยงท่าก้าวขึ้นสเต็ปสูงขาเดียวหากพบความต่าง >= 1.5 ซม.",
+      });
+    }
+  }
+
+  if (
+    extras?.aromFlexDeg != null &&
+    Number.isFinite(extras.aromFlexDeg) &&
+    extras.aromFlexDeg < 95
+  ) {
+    items.push({
+      id: "limited_arom_flexion",
+      severity: "caution",
+      title_en: "Limited active knee flexion ROM",
+      title_th: "พิสัยการงอข้อเข่าด้วยตนเอง (AROM) จำกัด",
+      detail_en:
+        "Active flexion is below 95°. Prioritize mobility drills (heel slides, seated dangle) prior to deep closed-chain strengthening.",
+      detail_th:
+        "มุมงอเข่าด้วยตนเองน้อยกว่า 95° ควรเน้นท่าเพิ่มความยืดหยุ่นและการเคลื่อนไหวข้อ (heel slides, seated dangle) ก่อนฝึกกำลังแบบงอเข่าลึก",
+    });
+  }
+
+  if (
+    extras?.fppaPeakDeg != null &&
+    Number.isFinite(extras.fppaPeakDeg) &&
+    extras.fppaPeakDeg > 15
+  ) {
+    items.push({
+      id: "elevated_dynamic_valgus",
+      severity: "caution",
+      title_en: "Elevated dynamic knee valgus (FPPA > 15°)",
+      title_th: "พบเข่าบิดเข้าด้านในขณะเคลื่อนไหว (FPPA > 15°)",
+      detail_en:
+        "Dynamic medial collapse exceeds 15°. Emphasize gluteus medius control and hip external rotation cues before progressing to Tier 3-4 CKC loads.",
+      detail_th:
+        "มุมเข่าพับเข้าในขณะเคลื่อนไหวเกิน 15° ควรเน้นการควบคุมกล้ามเนื้อกางสะโพก (gluteus medius) ก่อนเพิ่มแรงกดแบบปิดในระดับ Tier 3-4",
+    });
+  }
+
+  if (
+    extras?.pelvicDropDeg != null &&
+    Number.isFinite(extras.pelvicDropDeg) &&
+    extras.pelvicDropDeg >= 4
+  ) {
+    items.push({
+      id: "trendelenburg_pelvic_drop",
+      severity: "caution",
+      title_en: "Trendelenburg pelvic drop cue (>= 4°)",
+      title_th: "สัญญาณเชิงกรานตกแบบ Trendelenburg (>= 4°)",
+      detail_en:
+        "Contralateral pelvic drop suggests hip abductor weakness. Incorporate staged hip abductor strengthening and balance control.",
+      detail_th:
+        "การตกของเชิงกรานบ่งชี้ถึงความอ่อนแรงของกล้ามเนื้อกางสะโพก แนะนำเสริมท่าฝึกกล้ามเนื้อสะโพกด้านข้างและการทรงตัวแบบเป็นลำดับขั้น",
+    });
+  }
+
+  return items;
+}
+
+const NEUTRAL_IMPLICATION_ITEM: ClinicalImplicationItem = {
+  id: "neutral_screening",
+  severity: "info",
+  title_en: "Neutral alignment screening",
+  title_th: "ผลการคัดกรองแนวข้อเข่าอยู่ในเกณฑ์ปกติ",
+  detail_en:
+    "No major 2D alignment or functional red flags triggered. Confirm clinically with a licensed physical therapist before exercise progression.",
+  detail_th:
+    "ไม่พบสัญญาณความเสี่ยงสำคัญจากภาพคัดกรอง 2 มิติ ทั้งนี้ควรยืนยันด้วยการตรวจประเมินจากนักกายภาพบำบัดก่อนปรับเพิ่มโปรแกรมออกกำลังกาย",
+};
+
+/**
+ * Derives bilingual clinical HEP precautions and suggested progression ceiling
+ * from pose screening alignment metrics and optional ROM / functional extras.
+ */
+export function deriveClinicalImplications(
+  result: AlignmentAnalysisResult,
+  extras?: ClinicalImplicationExtras
+): ClinicalImplicationItem[] {
+  const items = deriveSingleViewImplications(result, extras);
+  if (items.length === 0) {
+    return [{ ...NEUTRAL_IMPLICATION_ITEM }];
+  }
+  return items;
+}
+
+export interface VisitDeltaMetrics {
+  coronalRightDeltaDeg: number;
+  coronalLeftDeltaDeg: number;
+  qAngleRightDeltaDeg: number;
+  qAngleLeftDeltaDeg: number;
+  pelvicTiltDeltaDeg: number;
+  sagittalExtDeltaDeg: number;
+}
+
+/**
+ * Computes rounded (1 decimal) longitudinal deltas (current - baseline)
+ * between two alignment screening visits.
+ */
+export function computeVisitDelta(
+  baseline: AlignmentAnalysisResult,
+  current: AlignmentAnalysisResult
+): VisitDeltaMetrics {
+  return {
+    coronalRightDeltaDeg: round1(
+      current.anterior.right.coronal.coronalDeviationDeg -
+        baseline.anterior.right.coronal.coronalDeviationDeg
+    ),
+    coronalLeftDeltaDeg: round1(
+      current.anterior.left.coronal.coronalDeviationDeg -
+        baseline.anterior.left.coronal.coronalDeviationDeg
+    ),
+    qAngleRightDeltaDeg: round1(
+      current.anterior.right.qAngle.angleDeg -
+        baseline.anterior.right.qAngle.angleDeg
+    ),
+    qAngleLeftDeltaDeg: round1(
+      current.anterior.left.qAngle.angleDeg -
+        baseline.anterior.left.qAngle.angleDeg
+    ),
+    pelvicTiltDeltaDeg: round1(
+      current.anterior.pelvicTilt.tiltDeg -
+        baseline.anterior.pelvicTilt.tiltDeg
+    ),
+    sagittalExtDeltaDeg: round1(
+      current.sagittal[current.sagittal.primarySide].extensionAngleDeg -
+        baseline.sagittal[baseline.sagittal.primarySide].extensionAngleDeg
+    ),
+  };
+}
+
+export interface CombinedSessionInputs {
+  anterior?: AlignmentAnalysisResult | null;
+  sagittal?: AlignmentAnalysisResult | null;
+  aromFlexDeg?: number | null;
+  promFlexDeg?: number | null;
+  extensionLagDeg?: number | null;
+  functionalScreening?: Record<string, unknown> | null;
+  assessedAt?: string;
+  language?: "en" | "th";
+}
+
+export interface PTBaselineCombinedPayload extends PTBaselineDeformityPayload {
+  pt_arom_flex?: number | null;
+  pt_prom_flex?: number | null;
+  pt_extension_lag_deg?: number | null;
+  session_views: {
+    anterior_captured: boolean;
+    sagittal_captured: boolean;
+    rom_captured: boolean;
+    functional_captured: boolean;
+  };
+  clinical_implications: ClinicalImplicationItem[];
+  functional_screening?: Record<string, unknown> | null;
+}
+
+function severityRank(severity: DeformitySeverity | null): number {
+  if (severity === "severe") return 3;
+  if (severity === "moderate") return 2;
+  if (severity === "mild") return 1;
+  return 0;
+}
+
+function implicationSeverityRank(severity: ClinicalImplicationItem["severity"]): number {
+  if (severity === "high") return 3;
+  if (severity === "caution") return 2;
+  return 1;
+}
+
+function optionalFiniteRound1(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) ? round1(value) : null;
+}
+
+function readFiniteNumber(
+  record: Record<string, unknown> | null | undefined,
+  key: string
+): number | null {
+  if (!record) return null;
+  const val = record[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function extractFunctionalExtras(
+  fs: Record<string, unknown> | null | undefined
+): { fppaPeakDeg: number | null; pelvicDropDeg: number | null } {
+  if (!fs) {
+    return { fppaPeakDeg: null, pelvicDropDeg: null };
+  }
+  const fppaCandidates = [
+    readFiniteNumber(fs, "fppaPeakDeg"),
+    readFiniteNumber(fs, "peakFppaDeg"),
+    readFiniteNumber(fs, "peakRightFppaDeg"),
+    readFiniteNumber(fs, "peakLeftFppaDeg"),
+  ].filter((v): v is number => v !== null);
+
+  const fppaPeakDeg = fppaCandidates.length > 0 ? Math.max(...fppaCandidates) : null;
+  const pelvicDropDeg =
+    readFiniteNumber(fs, "pelvicDropDeg") ?? readFiniteNumber(fs, "maxPelvicDropDeg");
+
+  return { fppaPeakDeg, pelvicDropDeg };
+}
+
+function buildCombinedDeformityNote(
+  anterior: AlignmentAnalysisResult,
+  sagittal: AlignmentAnalysisResult,
+  lang: "en" | "th"
+): string {
+  const antNote = buildDeformityNote(anterior, lang);
+  const sagNote = buildDeformityNote(sagittal, lang);
+  if (lang === "th") {
+    const stripDisclaimer = (note: string) =>
+      note.replace(CLINICAL_DISCLAIMER_TH, "").trim().replace(/\.$/, "");
+    return `${stripDisclaimer(antNote)} | ${stripDisclaimer(sagNote)}. ${CLINICAL_DISCLAIMER_TH}`;
+  }
+  const suffix = "Confirm with goniometer/radiograph.";
+  const stripSuffix = (note: string) =>
+    note.replace(suffix, "").trim().replace(/\.$/, "");
+  return `${stripSuffix(antNote)} | ${stripSuffix(sagNote)}. ${suffix}`;
+}
+
+/**
+ * Builds a backward-compatible multi-view PT baseline payload combining
+ * anterior alignment, sagittal profile, ROM goniometry, and functional screening.
+ */
+export function buildCombinedPTSessionPayload(
+  inputs: CombinedSessionInputs
+): PTBaselineCombinedPayload {
+  const { anterior, sagittal } = inputs;
+  if (!anterior && !sagittal) {
+    throw new Error(
+      "At least one alignment view (anterior or sagittal) is required to build a combined PT session payload."
+    );
+  }
+
+  const lang = inputs.language ?? "en";
+  const assessedAt = inputs.assessedAt ?? new Date().toISOString();
+
+  const aromFlex = optionalFiniteRound1(inputs.aromFlexDeg);
+  const promFlex = optionalFiniteRound1(inputs.promFlexDeg);
+  const extLag = optionalFiniteRound1(inputs.extensionLagDeg);
+  const functionalScreening = inputs.functionalScreening ?? null;
+
+  const { fppaPeakDeg, pelvicDropDeg } = extractFunctionalExtras(functionalScreening);
+  const extras: ClinicalImplicationExtras = {
+    aromFlexDeg: aromFlex,
+    fppaPeakDeg,
+    pelvicDropDeg,
+  };
+
+  // Resolve winning primary deformity across captured views.
+  let winner: AlignmentAnalysisResult;
+  if (anterior && sagittal) {
+    const antAbnormal = anterior.primaryDeformity !== "none";
+    const sagAbnormal = sagittal.primaryDeformity !== "none";
+    if (antAbnormal && !sagAbnormal) {
+      winner = anterior;
+    } else if (sagAbnormal && !antAbnormal) {
+      winner = sagittal;
+    } else if (antAbnormal && sagAbnormal) {
+      winner =
+        severityRank(sagittal.primarySeverity) > severityRank(anterior.primarySeverity)
+          ? sagittal
+          : anterior;
+    } else {
+      winner = anterior;
+    }
+  } else {
+    winner = (anterior ?? sagittal)!;
+  }
+
+  const basePayload = toPTBaselineDeformityPayload(winner, {
+    assessedAt,
+    language: lang,
+  });
+
+  // Merge bilateral leg payloads and note when both views are captured.
+  const left =
+    anterior && sagittal
+      ? buildLegPayload(anterior.anterior.left, sagittal.sagittal.left)
+      : basePayload.left;
+  const right =
+    anterior && sagittal
+      ? buildLegPayload(anterior.anterior.right, sagittal.sagittal.right)
+      : basePayload.right;
+  const ptLldCue = anterior
+    ? {
+        pelvic_tilt_deg: anterior.anterior.pelvicTilt.tiltDeg,
+        higher_side: anterior.anterior.pelvicTilt.higherSide,
+        asymmetry_flag: anterior.anterior.pelvicTilt.asymmetryFlag,
+      }
+    : null;
+  const ptDeformityNote =
+    anterior && sagittal
+      ? buildCombinedDeformityNote(anterior, sagittal, lang)
+      : basePayload.pt_deformity_note;
+  const calibrationUsed = anterior
+    ? {
+        left: anterior.anterior.left.qAngle.source === "calibrated_landmarks",
+        right: anterior.anterior.right.qAngle.source === "calibrated_landmarks",
+      }
+    : basePayload.assessment_meta.calibration_used;
+
+  // Combine and deduplicate clinical implications across all captured views.
+  const deduped = new Map<string, ClinicalImplicationItem>();
+  const viewsToCheck = [anterior, sagittal].filter(
+    (v): v is AlignmentAnalysisResult => Boolean(v)
+  );
+  for (let i = 0; i < viewsToCheck.length; i++) {
+    const viewItems = deriveSingleViewImplications(
+      viewsToCheck[i],
+      i === 0 ? extras : undefined
+    );
+    for (const item of viewItems) {
+      const existing = deduped.get(item.id);
+      if (
+        !existing ||
+        implicationSeverityRank(item.severity) >
+          implicationSeverityRank(existing.severity)
+      ) {
+        deduped.set(item.id, item);
+      }
+    }
+  }
+  const clinicalImplications =
+    deduped.size > 0
+      ? Array.from(deduped.values())
+      : [{ ...NEUTRAL_IMPLICATION_ITEM }];
+
+  return {
+    ...basePayload,
+    pt_deformity_note: ptDeformityNote,
+    pt_lld_cue: ptLldCue,
+    assessment_meta: {
+      ...basePayload.assessment_meta,
+      calibration_used: calibrationUsed,
+    },
+    left,
+    right,
+    pt_arom_flex: aromFlex,
+    pt_prom_flex: promFlex,
+    pt_extension_lag_deg: extLag,
+    session_views: {
+      anterior_captured: Boolean(anterior),
+      sagittal_captured: Boolean(sagittal),
+      rom_captured: aromFlex != null || promFlex != null || extLag != null,
+      functional_captured:
+        functionalScreening != null && Object.keys(functionalScreening).length > 0,
+    },
+    clinical_implications: clinicalImplications,
+    functional_screening: functionalScreening,
+  };
+}
+

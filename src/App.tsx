@@ -3,15 +3,21 @@ import {
   Activity,
   AlertTriangle,
   Camera,
+  Compass,
   Crosshair,
+  Dumbbell,
   Eye,
   ImageUp,
   Loader2,
   Monitor,
   Moon,
   RotateCcw,
+  Ruler,
+  ShieldCheck,
+  ShieldOff,
   Sparkles,
   Sun,
+  Timer,
   Upload,
 } from "lucide-react";
 import {
@@ -29,8 +35,15 @@ import {
   type PresetId,
 } from "./data/presets";
 import {
+  deleteVisitSnapshot,
+  loadVisitHistory,
+  saveVisitSnapshot,
+  type SavedVisitSnapshot,
+} from "./data/visitHistory";
+import {
   STRINGS,
   type AppLanguage,
+  type AppSuiteTab,
   type InputMode,
   type ThemeMode,
 } from "./i18n/translations";
@@ -43,8 +56,14 @@ import {
   PoseStageOverlay,
   type CalibrationPinKey,
 } from "./components/PoseStageOverlay";
-import { ResultsPanel } from "./components/ResultsPanel";
+import {
+  ResultsPanel,
+  type ResultsPanelCombinedSession,
+} from "./components/ResultsPanel";
 import { WebcamPanel } from "./components/WebcamPanel";
+import { RomGoniometerPanel } from "./components/RomGoniometerPanel";
+import { DynamicTestsPanel } from "./components/DynamicTestsPanel";
+import { ExerciseCoachPanel } from "./components/ExerciseCoachPanel";
 
 const THEME_STORAGE_KEY = "bodypose-theme";
 
@@ -73,6 +92,7 @@ export function App() {
   const [language, setLanguage] = useState<AppLanguage>("en");
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialTheme);
   const [patientSex, setPatientSex] = useState<PatientSex>("male");
+  const [activeSuiteTab, setActiveSuiteTab] = useState<AppSuiteTab>("alignment");
   const [inputMode, setInputMode] = useState<InputMode>("preset");
 
   // Preset mode state
@@ -86,6 +106,9 @@ export function App() {
   // Upload mode state
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
   const [uploadedAspectRatio, setUploadedAspectRatio] = useState<number>(3 / 4);
+  const [uploadedOriginalLandmarks, setUploadedOriginalLandmarks] = useState<
+    NormalizedLandmark[] | null
+  >(null);
   const [uploadedLandmarks, setUploadedLandmarks] = useState<
     NormalizedLandmark[] | null
   >(null);
@@ -106,16 +129,32 @@ export function App() {
   const [webcamLiveAspect, setWebcamLiveAspect] = useState<number>(4 / 3);
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
   const [snapshotAspect, setSnapshotAspect] = useState<number>(4 / 3);
+  const [snapshotOriginalLandmarks, setSnapshotOriginalLandmarks] = useState<
+    NormalizedLandmark[] | null
+  >(null);
   const [snapshotLandmarks, setSnapshotLandmarks] = useState<
     NormalizedLandmark[] | null
   >(null);
   const [snapshotCalibration, setSnapshotCalibration] =
     useState<ManualCalibrationPins>({});
 
-  // Overlay toggles
+  // Overlay & privacy toggles
   const [calibrationEnabled, setCalibrationEnabled] = useState(false);
   const [showAngleArcs, setShowAngleArcs] = useState(true);
   const [showSkeleton, setShowSkeleton] = useState(true);
+  const [sagittalSide, setSagittalSide] = useState<LegSide | "auto">("auto");
+  const [faceBlurEnabled, setFaceBlurEnabled] = useState(true);
+
+  // Multi-view session state
+  const [combinedSession, setCombinedSession] =
+    useState<ResultsPanelCombinedSession>({});
+
+  // Visit history & ghost overlay comparison state
+  const [visits, setVisits] = useState<SavedVisitSnapshot[]>(() =>
+    loadVisitHistory()
+  );
+  const [compareVisitId, setCompareVisitId] = useState<string | null>(null);
+  const [showGhostOverlay, setShowGhostOverlay] = useState(true);
 
   const strings = STRINGS[language];
 
@@ -166,6 +205,7 @@ export function App() {
     setActivePresetId(id);
     setPresetLandmarks(cloneLandmarks(preset.landmarks));
     setPresetCalibration({});
+    setSagittalSide("auto");
     if (preset.viewPlane === "sagittal") {
       setCalibrationEnabled(false);
     }
@@ -178,6 +218,7 @@ export function App() {
       setUploadLowVis(false);
       setIsDetectingUpload(true);
       setUploadedCalibration({});
+      setSagittalSide("auto");
 
       const nextUrl = URL.createObjectURL(file);
       setUploadedImageUrl((prev) => {
@@ -200,9 +241,11 @@ export function App() {
         setUploadedAspectRatio(ar);
 
         const summary = await detectPoseFromImage(img);
-        setUploadedLandmarks(summary.landmarks);
+        setUploadedOriginalLandmarks(cloneLandmarks(summary.landmarks));
+        setUploadedLandmarks(cloneLandmarks(summary.landmarks));
         setUploadLowVis(!summary.lowerBodyVisible);
       } catch (err) {
+        setUploadedOriginalLandmarks(null);
         setUploadedLandmarks(null);
         if (err instanceof PoseServiceError) {
           switch (err.code) {
@@ -232,7 +275,8 @@ export function App() {
       aspectRatio: number;
     }) => {
       setSnapshotUrl(payload.imageDataUrl);
-      setSnapshotLandmarks(payload.landmarks);
+      setSnapshotOriginalLandmarks(cloneLandmarks(payload.landmarks));
+      setSnapshotLandmarks(cloneLandmarks(payload.landmarks));
       setSnapshotAspect(payload.aspectRatio);
       setSnapshotCalibration({});
     },
@@ -318,6 +362,7 @@ export function App() {
         patientSex,
         viewPlane: activeState.viewPlane,
         aspectRatio: activeState.aspectRatio,
+        sagittalSide,
       }),
     [
       activeState.landmarks,
@@ -325,8 +370,142 @@ export function App() {
       activeState.viewPlane,
       activeState.aspectRatio,
       patientSex,
+      sagittalSide,
     ]
   );
+
+  const selectedVisit = useMemo(
+    () => visits.find((v) => v.id === compareVisitId) ?? null,
+    [visits, compareVisitId]
+  );
+
+  const ghostLandmarks = useMemo(() => {
+    if (
+      !showGhostOverlay ||
+      !selectedVisit ||
+      selectedVisit.viewPlane !== activeState.viewPlane
+    ) {
+      return null;
+    }
+    return selectedVisit.landmarks;
+  }, [showGhostOverlay, selectedVisit, activeState.viewPlane]);
+
+  const hasRomAttached =
+    combinedSession.aromFlexDeg != null ||
+    combinedSession.promFlexDeg != null ||
+    combinedSession.extensionLagDeg != null;
+
+  const hasFunctionalAttached = Boolean(
+    combinedSession.functionalSummary &&
+      Object.keys(combinedSession.functionalSummary).length > 0
+  );
+
+  const alignmentSessionBadgeCount =
+    (hasRomAttached ? 1 : 0) + (hasFunctionalAttached ? 1 : 0);
+
+  const handleSaveViewToSession = useCallback(
+    (plane: "anterior" | "sagittal") => {
+      setCombinedSession((prev) =>
+        plane === "anterior"
+          ? { ...prev, anteriorResult: analysis }
+          : { ...prev, sagittalResult: analysis }
+      );
+    },
+    [analysis]
+  );
+
+  const handleRecordRom = useCallback(
+    (payload: {
+      aromFlexDeg?: number;
+      promFlexDeg?: number;
+      extensionLagDeg?: number;
+    }) => {
+      setCombinedSession((prev) => ({
+        ...prev,
+        ...(payload.aromFlexDeg !== undefined
+          ? { aromFlexDeg: payload.aromFlexDeg }
+          : {}),
+        ...(payload.promFlexDeg !== undefined
+          ? { promFlexDeg: payload.promFlexDeg }
+          : {}),
+        ...(payload.extensionLagDeg !== undefined
+          ? { extensionLagDeg: payload.extensionLagDeg }
+          : {}),
+      }));
+    },
+    []
+  );
+
+  const handleAttachFunctionalSummary = useCallback(
+    (summary: Record<string, unknown>) => {
+      setCombinedSession((prev) => ({ ...prev, functionalSummary: summary }));
+    },
+    []
+  );
+
+  const handleClearSession = useCallback(() => {
+    setCombinedSession({});
+  }, []);
+
+  const handleSaveVisit = useCallback(() => {
+    const primarySagittal =
+      analysis.sagittal.primarySide === "right"
+        ? analysis.sagittal.right
+        : analysis.sagittal.left;
+    const sourceLabel =
+      inputMode === "preset"
+        ? activePreset.short_en
+        : inputMode === "upload"
+          ? "Upload Photo"
+          : "Webcam Snapshot";
+    const viewLabel =
+      activeState.viewPlane === "anterior" ? "Anterior" : "Sagittal";
+    const nextVisits = saveVisitSnapshot({
+      label: `${sourceLabel} (${viewLabel})`,
+      viewPlane: activeState.viewPlane,
+      patientSex,
+      aspectRatio: activeState.aspectRatio,
+      primaryDeformity: analysis.primaryDeformity,
+      primarySeverity: analysis.primarySeverity,
+      coronalRightDeg: analysis.anterior.right.coronal.coronalDeviationDeg,
+      coronalLeftDeg: analysis.anterior.left.coronal.coronalDeviationDeg,
+      qAngleRightDeg: analysis.anterior.right.qAngle.angleDeg,
+      qAngleLeftDeg: analysis.anterior.left.qAngle.angleDeg,
+      pelvicTiltDeg: analysis.anterior.pelvicTilt.tiltDeg,
+      sagittalExtDeg: primarySagittal.extensionAngleDeg,
+      aromFlexDeg: combinedSession.aromFlexDeg ?? undefined,
+      promFlexDeg: combinedSession.promFlexDeg ?? undefined,
+      landmarks: cloneLandmarks(activeState.landmarks),
+    });
+    setVisits(nextVisits);
+  }, [
+    activePreset.short_en,
+    activeState.aspectRatio,
+    activeState.landmarks,
+    activeState.viewPlane,
+    analysis,
+    combinedSession.aromFlexDeg,
+    combinedSession.promFlexDeg,
+    inputMode,
+    patientSex,
+  ]);
+
+  const handleSelectCompareVisit = useCallback((id: string | null) => {
+    setCompareVisitId(id);
+    if (id) {
+      setShowGhostOverlay(true);
+    }
+  }, []);
+
+  const handleDeleteVisit = useCallback((id: string) => {
+    const nextVisits = deleteVisitSnapshot(id);
+    setVisits(nextVisits);
+    setCompareVisitId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleToggleGhostOverlay = useCallback(() => {
+    setShowGhostOverlay((prev) => !prev);
+  }, []);
 
   const handleMovePoseLandmark = useCallback(
     (index: number, next: Point2D) => {
@@ -370,11 +549,22 @@ export function App() {
       setPresetLandmarks(cloneLandmarks(activePreset.landmarks));
       setPresetCalibration({});
     } else if (inputMode === "upload") {
+      if (uploadedOriginalLandmarks) {
+        setUploadedLandmarks(cloneLandmarks(uploadedOriginalLandmarks));
+      }
       setUploadedCalibration({});
     } else if (inputMode === "webcam") {
+      if (snapshotOriginalLandmarks) {
+        setSnapshotLandmarks(cloneLandmarks(snapshotOriginalLandmarks));
+      }
       setSnapshotCalibration({});
     }
-  }, [activePreset.landmarks, inputMode]);
+  }, [
+    activePreset.landmarks,
+    inputMode,
+    uploadedOriginalLandmarks,
+    snapshotOriginalLandmarks,
+  ]);
 
   const showStaticOverlay =
     inputMode === "preset" ||
@@ -402,7 +592,7 @@ export function App() {
           </div>
 
           {/* Controls: Sex Ref, Theme, Language */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="no-print flex flex-wrap items-center gap-2">
             {/* Male / Female Reference Toggle */}
             <div
               role="group"
@@ -521,11 +711,115 @@ export function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-5">
+        {/* Top-Level 4-Mode Clinical Suite Navigation */}
+        <nav
+          aria-label="Assessment mode"
+          className="no-print mb-5 grid grid-cols-2 gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs sm:inline-flex sm:flex-wrap sm:gap-2 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <button
+            type="button"
+            id="nav-suite-alignment"
+            aria-pressed={activeSuiteTab === "alignment"}
+            onClick={() => setActiveSuiteTab("alignment")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+              activeSuiteTab === "alignment"
+                ? "bg-teal-600 text-white shadow-sm"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Compass className="h-4 w-4 shrink-0" />
+            <span>{strings.navAlignment}</span>
+            {alignmentSessionBadgeCount > 0 && (
+              <span
+                data-testid="alignment-session-badge"
+                className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold tabular-nums-clinical ${
+                  activeSuiteTab === "alignment"
+                    ? "bg-white text-teal-800"
+                    : "bg-teal-100 text-teal-800 dark:bg-teal-900/60 dark:text-teal-200"
+                }`}
+              >
+                {alignmentSessionBadgeCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            id="nav-suite-rom"
+            aria-pressed={activeSuiteTab === "rom"}
+            onClick={() => setActiveSuiteTab("rom")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+              activeSuiteTab === "rom"
+                ? "bg-teal-600 text-white shadow-sm"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Ruler className="h-4 w-4 shrink-0" />
+            <span>{strings.navRom}</span>
+          </button>
+
+          <button
+            type="button"
+            id="nav-suite-dynamic"
+            aria-pressed={activeSuiteTab === "dynamic"}
+            onClick={() => setActiveSuiteTab("dynamic")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+              activeSuiteTab === "dynamic"
+                ? "bg-teal-600 text-white shadow-sm"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Timer className="h-4 w-4 shrink-0" />
+            <span>{strings.navDynamic}</span>
+          </button>
+
+          <button
+            type="button"
+            id="nav-suite-coach"
+            aria-pressed={activeSuiteTab === "coach"}
+            onClick={() => setActiveSuiteTab("coach")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+              activeSuiteTab === "coach"
+                ? "bg-teal-600 text-white shadow-sm"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Dumbbell className="h-4 w-4 shrink-0" />
+            <span>{strings.navCoach}</span>
+          </button>
+        </nav>
+
+        {activeSuiteTab === "rom" && (
+          <RomGoniometerPanel
+            language={language}
+            strings={strings}
+            recordedAromDeg={combinedSession.aromFlexDeg ?? null}
+            recordedPromDeg={combinedSession.promFlexDeg ?? null}
+            onRecordRom={handleRecordRom}
+          />
+        )}
+
+        {activeSuiteTab === "dynamic" && (
+          <DynamicTestsPanel
+            language={language}
+            strings={strings}
+            patientSex={patientSex}
+            attachedSummary={combinedSession.functionalSummary ?? null}
+            onAttachFunctionalSummary={handleAttachFunctionalSummary}
+          />
+        )}
+
+        {activeSuiteTab === "coach" && (
+          <ExerciseCoachPanel language={language} strings={strings} />
+        )}
+
+        {activeSuiteTab === "alignment" && (
+        <>
         {/* Input Mode Tabs */}
         <div
           role="tablist"
           aria-label="Input mode"
-          className="mb-5 grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:inline-flex sm:gap-2"
+          className="no-print mb-5 grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:inline-flex sm:gap-2"
         >
           <button
             type="button"
@@ -767,6 +1061,7 @@ export function App() {
                       id="btn-webcam-resume"
                       onClick={() => {
                         setSnapshotUrl(null);
+                        setSnapshotOriginalLandmarks(null);
                         setSnapshotLandmarks(null);
                         setSnapshotCalibration({});
                       }}
@@ -783,6 +1078,8 @@ export function App() {
                     patientSex={patientSex}
                     viewPlane={webcamViewPlane}
                     strings={strings}
+                    language={language}
+                    faceBlurEnabled={faceBlurEnabled}
                     onCaptureSnapshot={handleCaptureSnapshot}
                     onLiveLandmarks={handleLiveLandmarks}
                   />
@@ -806,12 +1103,16 @@ export function App() {
                   }
                   calibration={activeState.calibration}
                   strings={strings}
+                  faceBlurEnabled={faceBlurEnabled}
+                  ghostLandmarks={ghostLandmarks}
+                  sagittalSide={sagittalSide}
+                  onChangeSagittalSide={setSagittalSide}
                   onMovePoseLandmark={handleMovePoseLandmark}
                   onMoveCalibrationPin={handleMoveCalibrationPin}
                 />
 
                 {/* Stage Action Toolbar */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="no-print flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     {activeState.viewPlane === "anterior" && (
                       <button
@@ -840,6 +1141,31 @@ export function App() {
                       <RotateCcw className="h-3.5 w-3.5" />
                       {strings.btnResetPins}
                     </button>
+
+                    {(inputMode === "upload" ||
+                      inputMode === "webcam" ||
+                      activeState.backgroundImageUrl !== null) && (
+                      <button
+                        type="button"
+                        id="btn-toggle-face-blur"
+                        aria-pressed={faceBlurEnabled}
+                        onClick={() => setFaceBlurEnabled((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                          faceBlurEnabled
+                            ? "border-teal-600 bg-teal-50 text-teal-900 dark:border-teal-500 dark:bg-teal-950/50 dark:text-teal-200"
+                            : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                        }`}
+                      >
+                        {faceBlurEnabled ? (
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                        ) : (
+                          <ShieldOff className="h-3.5 w-3.5" />
+                        )}
+                        {faceBlurEnabled
+                          ? strings.btnFaceBlurOn
+                          : strings.btnFaceBlurOff}
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -879,8 +1205,20 @@ export function App() {
             language={language}
             strings={strings}
             hasActivePose={activeState.hasRealLandmarks}
+            combinedSession={combinedSession}
+            onSaveViewToSession={handleSaveViewToSession}
+            onClearSession={handleClearSession}
+            visits={visits}
+            compareVisitId={compareVisitId}
+            onSaveVisit={handleSaveVisit}
+            onSelectCompareVisit={handleSelectCompareVisit}
+            onDeleteVisit={handleDeleteVisit}
+            showGhostOverlay={showGhostOverlay}
+            onToggleGhostOverlay={handleToggleGhostOverlay}
           />
         </div>
+        </>
+        )}
       </main>
     </div>
   );

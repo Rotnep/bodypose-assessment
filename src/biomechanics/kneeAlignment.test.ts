@@ -2,13 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
   POSE_LANDMARK_INDEX,
   analyzeLowerLimbAlignment,
+  buildCombinedPTSessionPayload,
   classifyCoronalDeviation,
   classifyQAngle,
   classifySagittalExtension,
+  computeMedianLandmarks,
+  computeVisitDelta,
+  deriveClinicalImplications,
   estimateBonyLandmarks,
+  extractFacePrivacyRegion,
   toPTBaselineDeformityPayload,
   type NormalizedLandmark,
 } from "./kneeAlignment";
+import { DEMO_STAGE_ASPECT_RATIO, SAMPLE_PRESETS } from "../data/presets";
 
 function createNeutralPose(overrides: Partial<Record<number, Partial<NormalizedLandmark>>> = {}): NormalizedLandmark[] {
   const landmarks: NormalizedLandmark[] = Array.from({ length: 33 }, () => ({
@@ -376,4 +382,304 @@ describe("kneeAlignment biomechanics engine", () => {
       })
     ).toThrow(/Missing or invalid pose landmark/);
   });
+
+  it("computes coordinate-wise median landmarks across odd/even frames and rejects outliers", () => {
+    const f1: NormalizedLandmark[] = [
+      { x: 0.4, y: 0.2, z: -0.1, visibility: 0.9 },
+      { x: 0.6, y: 0.8 },
+    ];
+    const f2: NormalizedLandmark[] = [
+      { x: 0.42, y: 0.22, z: 0.0, visibility: 0.95 },
+      { x: 0.61, y: 0.82 },
+    ];
+    const f3: NormalizedLandmark[] = [
+      { x: 0.99, y: 0.99, z: 5.0, visibility: 0.1 }, // outlier spike
+      { x: 0.65, y: 0.79 },
+    ];
+
+    const oddMedian = computeMedianLandmarks([f1, f2, f3]);
+    expect(oddMedian[0]).toEqual({ x: 0.42, y: 0.22, z: 0.0, visibility: 0.9 });
+    expect(oddMedian[1]).toEqual({ x: 0.61, y: 0.8 });
+    expect(oddMedian[1].z).toBeUndefined();
+    expect(oddMedian[1].visibility).toBeUndefined();
+
+    const evenMedian = computeMedianLandmarks([f1, f2]);
+    expect(evenMedian[0].x).toBeCloseTo(0.41, 6);
+    expect(evenMedian[0].y).toBeCloseTo(0.21, 6);
+    expect(evenMedian[0].z).toBeCloseTo(-0.05, 6);
+    expect(evenMedian[0].visibility).toBeCloseTo(0.925, 6);
+
+    expect(() => computeMedianLandmarks([])).toThrow(/empty frame list/i);
+    expect(() => computeMedianLandmarks([f1, [f1[0]]])).toThrow(/Inconsistent landmark count/i);
+  });
+
+  it("extracts padded face privacy oval from face landmarks and falls back cleanly when ears/eyes are default", () => {
+    expect(extractFacePrivacyRegion([])).toBeNull();
+
+    // Preset fallback: indices 1..10 are placeholder (0.5, 0.5) far from nose (0.5, 0.06)
+    const presetFallback = extractFacePrivacyRegion(SAMPLE_PRESETS[0].landmarks);
+    expect(presetFallback).not.toBeNull();
+    expect(presetFallback!.visible).toBe(true);
+    expect(presetFallback!.cx).toBeCloseTo(0.5, 2);
+    expect(presetFallback!.cy).toBeGreaterThanOrEqual(0);
+    expect(presetFallback!.cy).toBeLessThan(0.12);
+    expect(presetFallback!.rx).toBeGreaterThan(0.05);
+    expect(presetFallback!.ry).toBeGreaterThan(0.06);
+
+    // Sagittal fallback: narrow shoulders
+    const sagittalFallback = extractFacePrivacyRegion(SAMPLE_PRESETS[4].landmarks);
+    expect(sagittalFallback).not.toBeNull();
+    expect(sagittalFallback!.visible).toBe(true);
+    expect(sagittalFallback!.cx).toBeGreaterThan(0.45);
+    expect(sagittalFallback!.cx).toBeLessThan(0.6);
+
+    // Real face landmarks 0..10
+    const realFace = createNeutralPose({
+      0: { x: 0.48, y: 0.14, visibility: 0.99 },
+      1: { x: 0.49, y: 0.12, visibility: 0.98 },
+      2: { x: 0.5, y: 0.12, visibility: 0.98 },
+      3: { x: 0.51, y: 0.12, visibility: 0.98 },
+      4: { x: 0.47, y: 0.12, visibility: 0.98 },
+      5: { x: 0.46, y: 0.12, visibility: 0.98 },
+      6: { x: 0.45, y: 0.12, visibility: 0.98 },
+      7: { x: 0.53, y: 0.13, visibility: 0.95 },
+      8: { x: 0.43, y: 0.13, visibility: 0.95 },
+      9: { x: 0.495, y: 0.165, visibility: 0.96 },
+      10: { x: 0.465, y: 0.165, visibility: 0.96 },
+    });
+    const realRegion = extractFacePrivacyRegion(realFace);
+    expect(realRegion).not.toBeNull();
+    expect(realRegion!.visible).toBe(true);
+    expect(realRegion!.cx).toBeCloseTo(0.48, 2);
+    expect(realRegion!.cy).toBeCloseTo(0.14, 2);
+    expect(realRegion!.rx).toBeGreaterThanOrEqual(0.06);
+    expect(realRegion!.ry).toBeGreaterThanOrEqual(0.07);
+
+    // Low nose visibility marks visible: false
+    const hiddenFace = createNeutralPose({
+      [POSE_LANDMARK_INDEX.NOSE]: { x: 0.5, y: 0.08, visibility: 0.05 },
+    });
+    const hiddenRegion = extractFacePrivacyRegion(hiddenFace);
+    expect(hiddenRegion?.visible).toBe(false);
+  });
+
+  it("derives bilingual clinical implications with zero Thai characters in EN fields", () => {
+    const thaiRe = /[\u0E00-\u0E7F]/;
+
+    // Neutral anterior pose -> single info item
+    const neutralRes = analyzeLowerLimbAlignment({
+      landmarks: createNeutralPose(),
+      patientSex: "male",
+      viewPlane: "anterior",
+    });
+    const neutralItems = deriveClinicalImplications(neutralRes);
+    expect(neutralItems).toHaveLength(1);
+    expect(neutralItems[0].severity).toBe("info");
+    expect(neutralItems[0].title_en).not.toMatch(thaiRe);
+    expect(neutralItems[0].detail_en).not.toMatch(thaiRe);
+    expect(neutralItems[0].title_th).toMatch(thaiRe);
+
+    // Severe valgus + elevated Q-angle + pelvic tilt + ROM & functional flags
+    const severePose = createNeutralPose({
+      [POSE_LANDMARK_INDEX.RIGHT_HIP]: { x: 0.39, y: 0.25 },
+      [POSE_LANDMARK_INDEX.LEFT_HIP]: { x: 0.61, y: 0.28 },
+      [POSE_LANDMARK_INDEX.RIGHT_KNEE]: { x: 0.43, y: 0.56 },
+      [POSE_LANDMARK_INDEX.LEFT_KNEE]: { x: 0.57, y: 0.56 },
+    });
+    const severeRes = analyzeLowerLimbAlignment({
+      landmarks: severePose,
+      patientSex: "female",
+      viewPlane: "anterior",
+    });
+    const severeItems = deriveClinicalImplications(severeRes, {
+      aromFlexDeg: 88,
+      fppaPeakDeg: 18.5,
+      pelvicDropDeg: 4.5,
+    });
+    const ids = severeItems.map((i) => i.id);
+    expect(ids).toContain("severe_deformity");
+    expect(ids).toContain("elevated_q_angle");
+    expect(ids).toContain("pelvic_tilt_asymmetry");
+    expect(ids).toContain("limited_arom_flexion");
+    expect(ids).toContain("elevated_dynamic_valgus");
+    expect(ids).toContain("trendelenburg_pelvic_drop");
+    const severeItem = severeItems.find((i) => i.id === "severe_deformity");
+    expect(severeItem?.severity).toBe("high");
+    expect(severeItem?.suggested_max_tier).toBe(2);
+    for (const item of severeItems) {
+      expect(item.title_en).not.toMatch(thaiRe);
+      expect(item.detail_en).not.toMatch(thaiRe);
+      expect(item.title_th).toMatch(thaiRe);
+      expect(item.detail_th).toMatch(thaiRe);
+    }
+
+    // Recurvatum precaution
+    const recRes = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[5].landmarks,
+      patientSex: "female",
+      viewPlane: "sagittal",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    const recItems = deriveClinicalImplications(recRes);
+    const recItem = recItems.find((i) => i.id === "recurvatum");
+    expect(recItem?.severity).toBe("caution");
+    expect(recItem?.detail_en).toMatch(/TKE/i);
+    expect(recItem?.detail_en).not.toMatch(thaiRe);
+
+    // Flexion contracture precaution
+    const flexRes = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[4].landmarks,
+      patientSex: "male",
+      viewPlane: "sagittal",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    const flexItems = deriveClinicalImplications(flexRes);
+    const flexItem = flexItems.find((i) => i.id === "flexion_contracture");
+    expect(flexItem?.severity).toBe("caution");
+    expect(flexItem?.detail_en).toMatch(/hamstring/i);
+    expect(flexItem?.detail_en).not.toMatch(thaiRe);
+  });
+
+  it("computes rounded 1-decimal longitudinal visit deltas (current - baseline)", () => {
+    const baseline = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[1].landmarks, // varus
+      patientSex: "male",
+      viewPlane: "anterior",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    const current = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[0].landmarks, // normal
+      patientSex: "male",
+      viewPlane: "anterior",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+
+    const delta = computeVisitDelta(baseline, current);
+    expect(delta.coronalRightDeltaDeg).toBeLessThan(0);
+    expect(delta.coronalLeftDeltaDeg).toBeLessThan(0);
+    expect(Object.is(delta.pelvicTiltDeltaDeg, -0)).toBe(false);
+
+    const zeroDelta = computeVisitDelta(current, current);
+    expect(zeroDelta).toEqual({
+      coronalRightDeltaDeg: 0,
+      coronalLeftDeltaDeg: 0,
+      qAngleRightDeltaDeg: 0,
+      qAngleLeftDeltaDeg: 0,
+      pelvicTiltDeltaDeg: 0,
+      sagittalExtDeltaDeg: 0,
+    });
+  });
+
+  it("builds backward-compatible combined multi-view PT session payloads in EN and TH", () => {
+    const thaiRe = /[\u0E00-\u0E7F]/;
+
+    expect(() => buildCombinedPTSessionPayload({})).toThrow(/At least one alignment view/i);
+
+    const anteriorMildVarus = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[1].landmarks, // varus
+      patientSex: "male",
+      viewPlane: "anterior",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    const sagittalModerateRec = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[5].landmarks, // recurvatum moderate
+      patientSex: "male",
+      viewPlane: "sagittal",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+
+    const combinedEn = buildCombinedPTSessionPayload({
+      anterior: anteriorMildVarus,
+      sagittal: sagittalModerateRec,
+      aromFlexDeg: 91.4,
+      promFlexDeg: 102.2,
+      extensionLagDeg: 0,
+      functionalScreening: { peakRightFppaDeg: 17.2, maxPelvicDropDeg: 4.3 },
+      assessedAt: "2026-12-25T10:00:00.000Z",
+      language: "en",
+    });
+
+    expect(combinedEn.session_views).toEqual({
+      anterior_captured: true,
+      sagittal_captured: true,
+      rom_captured: true,
+      functional_captured: true,
+    });
+    expect(combinedEn.pt_arom_flex).toBe(91.4);
+    expect(combinedEn.pt_prom_flex).toBe(102.2);
+    expect(combinedEn.pt_extension_lag_deg).toBe(0);
+    expect(combinedEn.pt_lld_cue).not.toBeNull();
+    expect(combinedEn.pt_deformity_note).toMatch(/anterior/i);
+    expect(combinedEn.pt_deformity_note).toMatch(/sagittal/i);
+    expect(combinedEn.pt_deformity_note).not.toMatch(thaiRe);
+    expect(combinedEn.left.sagittal_classification).toBe(
+      sagittalModerateRec.sagittal.left.classification
+    );
+    expect(combinedEn.right.sagittal_classification).toBe(
+      sagittalModerateRec.sagittal.right.classification
+    );
+    expect(combinedEn.left.coronal_classification).toBe(
+      anteriorMildVarus.anterior.left.coronal.classification
+    );
+    const impIds = combinedEn.clinical_implications.map((i) => i.id);
+    expect(impIds).toContain("recurvatum");
+    expect(impIds).toContain("limited_arom_flexion");
+    expect(impIds).toContain("elevated_dynamic_valgus");
+    expect(impIds).toContain("trendelenburg_pelvic_drop");
+
+    // TH combined payload contains Thai and omits English severity labels
+    const combinedTh = buildCombinedPTSessionPayload({
+      anterior: anteriorMildVarus,
+      sagittal: sagittalModerateRec,
+      assessedAt: "2026-12-25T10:00:00.000Z",
+      language: "th",
+    });
+    expect(combinedTh.pt_deformity_note).toMatch(thaiRe);
+    expect(combinedTh.pt_deformity_note).not.toMatch(/\b(mild|moderate|severe)\b/i);
+    expect(combinedTh.session_views.rom_captured).toBe(false);
+    expect(combinedTh.session_views.functional_captured).toBe(false);
+
+    // Sagittal-only picks sagittal and sets pt_lld_cue to null
+    const sagOnly = buildCombinedPTSessionPayload({
+      sagittal: sagittalModerateRec,
+      language: "en",
+    });
+    expect(sagOnly.pt_deformity).toBe("recurvatum");
+    expect(sagOnly.pt_lld_cue).toBeNull();
+    expect(sagOnly.session_views.anterior_captured).toBe(false);
+    expect(sagOnly.session_views.sagittal_captured).toBe(true);
+  });
+
+  it("preserves SAMPLE_PRESETS[1] as varus and validates new sagittal_recurvatum and rom_flexion_supine presets", () => {
+    expect(SAMPLE_PRESETS[0].id).toBe("normal");
+    expect(SAMPLE_PRESETS[1].id).toBe("varus");
+    expect(SAMPLE_PRESETS[2].id).toBe("valgus");
+    expect(SAMPLE_PRESETS[3].id).toBe("asymmetric_varus");
+    expect(SAMPLE_PRESETS[4].id).toBe("sagittal_flexion");
+    expect(SAMPLE_PRESETS[5].id).toBe("sagittal_recurvatum");
+    expect(SAMPLE_PRESETS[6].id).toBe("rom_flexion_supine");
+
+    const rec = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[5].landmarks,
+      patientSex: "male",
+      viewPlane: "sagittal",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    expect(rec.sagittal.right.facingDirection).toBe(1);
+    expect(rec.sagittal.right.extensionAngleDeg).toBeLessThanOrEqual(-10);
+    expect(rec.sagittal.right.extensionAngleDeg).toBeGreaterThanOrEqual(-13);
+    expect(rec.primaryDeformity).toBe("recurvatum");
+    expect(rec.primarySeverity).toBe("moderate");
+
+    const rom = analyzeLowerLimbAlignment({
+      landmarks: SAMPLE_PRESETS[6].landmarks,
+      patientSex: "female",
+      viewPlane: "sagittal",
+      aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    });
+    const flexionDeg = 180 - rom.sagittal[rom.sagittal.primarySide].interiorAngleDeg;
+    expect(flexionDeg).toBeGreaterThanOrEqual(110);
+    expect(flexionDeg).toBeLessThanOrEqual(115);
+  });
 });
+

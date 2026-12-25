@@ -9,7 +9,9 @@ export type PresetId =
   | "varus"
   | "valgus"
   | "asymmetric_varus"
-  | "sagittal_flexion";
+  | "sagittal_flexion"
+  | "sagittal_recurvatum"
+  | "rom_flexion_supine";
 
 export interface SamplePreset {
   id: PresetId;
@@ -178,6 +180,62 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       [POSE_LANDMARK_INDEX.LEFT_ANKLE]: { x: 0.452, y: 0.858, visibility: 0.55 },
       [POSE_LANDMARK_INDEX.LEFT_HEEL]: { x: 0.415, y: 0.894, visibility: 0.5 },
       [POSE_LANDMARK_INDEX.LEFT_FOOT_INDEX]: { x: 0.565, y: 0.898, visibility: 0.5 },
+    }),
+  },
+  {
+    id: "sagittal_recurvatum",
+    viewPlane: "sagittal",
+    aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    label_en: "Sagittal Genu Recurvatum",
+    label_th: "ด้านข้าง: เข่าแอ่นหลัง (Genu Recurvatum)",
+    short_en: "Genu Recurvatum",
+    short_th: "เข่าแอ่นหลัง",
+    summary_en: "Side profile facing right showing posterior knee bowing (~11.5° hyperextension).",
+    summary_th: "ภาพด้านข้างหันขวา แสดงภาวะเข่าแอ่นไปด้านหลัง (ประมาณ -11.5°)",
+    landmarks: makePose({
+      [POSE_LANDMARK_INDEX.NOSE]: { x: 0.54, y: 0.06, visibility: 0.95 },
+      [POSE_LANDMARK_INDEX.RIGHT_SHOULDER]: { x: 0.485, y: 0.12, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.LEFT_SHOULDER]: { x: 0.465, y: 0.125, visibility: 0.55 },
+      // Primary visible right leg facing RIGHT with posterior knee bow (recurvatum ~ -11.5 deg)
+      [POSE_LANDMARK_INDEX.RIGHT_HIP]: { x: 0.49, y: 0.24, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_KNEE]: { x: 0.454, y: 0.56, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_ANKLE]: { x: 0.49, y: 0.855, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_HEEL]: { x: 0.45, y: 0.892, visibility: 0.98 },
+      [POSE_LANDMARK_INDEX.RIGHT_FOOT_INDEX]: { x: 0.605, y: 0.896, visibility: 0.98 },
+      // Far left leg occluded / background reference
+      [POSE_LANDMARK_INDEX.LEFT_HIP]: { x: 0.475, y: 0.245, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_KNEE]: { x: 0.442, y: 0.565, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_ANKLE]: { x: 0.475, y: 0.858, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_HEEL]: { x: 0.435, y: 0.894, visibility: 0.5 },
+      [POSE_LANDMARK_INDEX.LEFT_FOOT_INDEX]: { x: 0.585, y: 0.898, visibility: 0.5 },
+    }),
+  },
+  {
+    id: "rom_flexion_supine",
+    viewPlane: "sagittal",
+    aspectRatio: DEMO_STAGE_ASPECT_RATIO,
+    label_en: "Supine Knee Flexion ROM (~112°)",
+    label_th: "ท่านอนหงาย: มุมงอเข่า ROM (~112°)",
+    short_en: "Supine Flexion",
+    short_th: "งอเข่านอนหงาย",
+    summary_en: "Supine sagittal pose bent to ~112.4° knee flexion for ROM goniometer preview.",
+    summary_th: "ท่าด้านข้างนอนหงายงอเข่าประมาณ 112.4° สำหรับตัวอย่างเครื่องวัดมุม ROM",
+    landmarks: makePose({
+      [POSE_LANDMARK_INDEX.NOSE]: { x: 0.14, y: 0.58, visibility: 0.95 },
+      [POSE_LANDMARK_INDEX.RIGHT_SHOULDER]: { x: 0.24, y: 0.66, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.LEFT_SHOULDER]: { x: 0.23, y: 0.65, visibility: 0.55 },
+      // Primary visible right leg flexed ~112.4 deg (interior ~67.6 deg) in supine plinth position
+      [POSE_LANDMARK_INDEX.RIGHT_HIP]: { x: 0.48, y: 0.7, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_KNEE]: { x: 0.649, y: 0.484, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_ANKLE]: { x: 0.811, y: 0.692, visibility: 0.99 },
+      [POSE_LANDMARK_INDEX.RIGHT_HEEL]: { x: 0.79, y: 0.72, visibility: 0.98 },
+      [POSE_LANDMARK_INDEX.RIGHT_FOOT_INDEX]: { x: 0.895, y: 0.715, visibility: 0.98 },
+      // Far left leg occluded / background reference
+      [POSE_LANDMARK_INDEX.LEFT_HIP]: { x: 0.465, y: 0.695, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_KNEE]: { x: 0.634, y: 0.48, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_ANKLE]: { x: 0.795, y: 0.688, visibility: 0.55 },
+      [POSE_LANDMARK_INDEX.LEFT_HEEL]: { x: 0.775, y: 0.716, visibility: 0.5 },
+      [POSE_LANDMARK_INDEX.LEFT_FOOT_INDEX]: { x: 0.88, y: 0.71, visibility: 0.5 },
     }),
   },
 ];

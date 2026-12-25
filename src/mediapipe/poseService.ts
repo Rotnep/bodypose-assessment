@@ -36,10 +36,45 @@ export interface PoseDetectionSummary {
   minLowerBodyVisibility: number;
 }
 
-const MEDIAPIPE_WASM_CDN =
+export type CameraFacingMode = "environment" | "user";
+
+/**
+ * Builds standard getUserMedia constraints with ideal facing mode so desktop
+ * webcams gracefully fall back when a rear camera is requested.
+ */
+export function buildCameraConstraints(
+  facingMode: CameraFacingMode
+): MediaStreamConstraints {
+  return {
+    audio: false,
+    video: {
+      facingMode: { ideal: facingMode },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+    },
+  };
+}
+
+const DEFAULT_MEDIAPIPE_WASM_CDN =
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
-const POSE_MODEL_URL =
+const DEFAULT_POSE_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+
+function getOptionalViteEnv(key: string): string | undefined {
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+  const value = env?.[key];
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function getWasmUrl(): string {
+  return getOptionalViteEnv("VITE_MEDIAPIPE_WASM_URL") ?? DEFAULT_MEDIAPIPE_WASM_CDN;
+}
+
+function getPoseModelUrl(): string {
+  return getOptionalViteEnv("VITE_MEDIAPIPE_MODEL_URL") ?? DEFAULT_POSE_MODEL_URL;
+}
 
 interface CachedLandmarker {
   instance: PoseLandmarker;
@@ -54,7 +89,7 @@ let wasmFilesetPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null
 
 function getWasmFileset() {
   if (!wasmFilesetPromise) {
-    wasmFilesetPromise = FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_CDN).catch(
+    wasmFilesetPromise = FilesetResolver.forVisionTasks(getWasmUrl()).catch(
       (err) => {
         wasmFilesetPromise = null;
         throw err;
@@ -76,11 +111,13 @@ async function createLandmarkerWithFallback(
     );
   });
 
+  const modelAssetPath = getPoseModelUrl();
+
   for (const delegate of ["GPU", "CPU"] as const) {
     try {
       const instance = await PoseLandmarker.createFromOptions(vision, {
         baseOptions: {
-          modelAssetPath: POSE_MODEL_URL,
+          modelAssetPath,
           delegate,
         },
         runningMode: mode,
